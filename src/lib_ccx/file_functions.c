@@ -35,6 +35,8 @@ LLONG get_total_file_size(struct lib_ccx_ctx *ctx) // -1 if one of the file(s) f
 	{
 		if (0 == strcmp(ctx->inputfile[i], "-")) // Skip stdin
 			continue;
+		if (strstr(ctx->inputfile[i], "://")) // Skip URLs (HLS/DASH), FFmpeg reads them
+			continue;
 #ifdef _WIN32
 		h = OPEN(ctx->inputfile[i], O_RDONLY | O_BINARY);
 #else

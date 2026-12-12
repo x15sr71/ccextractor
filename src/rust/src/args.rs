@@ -135,7 +135,8 @@ Notes on spupng output format:
 )]
 #[command(arg_required_else_help = true)]
 pub struct Args {
-    /// file(s) to process
+    /// file(s) to process. FFmpeg builds (-DWITH_FFMPEG=ON) also take
+    /// HLS (.m3u8) and DASH (.mpd) playlists, local or http(s):// URLs.
     #[arg(value_name = "inputfile")]
     pub inputfile: Option<Vec<String>>,
     /// Use -o parameters to define output filename if you don't
@@ -402,6 +403,7 @@ pub struct Args {
     /// dedicated track is detected it will be processed instead
     /// of the video track. If you need to force the video track
     /// to be processed instead use this option.
+    /// The same applies to subtitle renditions of HLS/DASH input.
     #[arg(long, verbatim_doc_comment, help_heading=OPTIONS_AFFECTING_INPUT_FILES)]
     pub mp4vidtrack: bool,
     /// Some streams come with broadcast date information. When

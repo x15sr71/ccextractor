@@ -1600,7 +1600,19 @@ impl OptionsExt for Options {
         self.enc_cfg.extract = self.extract;
         if !self.is_inputfile_empty() {
             self.enc_cfg.multiple_files = true;
-            self.enc_cfg.first_input_file = self.inputfile.as_ref().unwrap()[0].to_string();
+            let first = &self.inputfile.as_ref().unwrap()[0];
+            // A URL has no local directory: name the output after its last path
+            // segment, in the current directory.
+            self.enc_cfg.first_input_file = match first.split_once("://") {
+                Some((_, rest)) => rest
+                    .split(['?', '#'])
+                    .next()
+                    .and_then(|path| path.rsplit('/').next())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("untitled")
+                    .to_string(),
+                None => first.to_string(),
+            };
         }
         self.enc_cfg.cc_to_stdout = self.cc_to_stdout;
         self.enc_cfg.write_format = self.write_format;

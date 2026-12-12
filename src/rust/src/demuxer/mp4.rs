@@ -12,6 +12,11 @@
 //! - `tx3g` / `mov_text` timed-text subtitles
 //!
 //! - `dvdsub` (DVD bitmap subtitles) via OCR through vobsub_decoder
+//!
+//! HLS (`.m3u8`) and DASH (`.mpd`) inputs, local or over HTTP(S), go through
+//! the same code: FFmpeg's own demuxers fetch the playlist and segments. Only
+//! one stream is read from them (see `select_streaming_track`), plus WebVTT
+//! subtitle renditions, which are handled like tx3g.
 
 use super::mprint::mprint_arguments;
 
@@ -97,6 +102,7 @@ enum TrackType {
     Cea708,
     Tx3g,
     DvdSub,
+    WebVtt,
 }
 
 /// Information about a track we want to process
@@ -105,6 +111,8 @@ struct TrackInfo {
     stream_index: usize,
     track_type: TrackType,
     timescale: u32,
+    /// Video packets carry start codes (MPEG-TS segments) instead of length prefixes.
+    annex_b: bool,
 }
 
 /// FourCC constants for codec identification
@@ -151,8 +159,21 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
     let open_msg = format!("Opening '{}' with FFmpeg: \0", path_display);
     mprint_text(open_msg.as_ptr() as *const c_char);
 
-    // Open the file with FFmpeg
-    let fmt_ctx = match AVFormatContextInput::open(path, None, &mut None) {
+    // HLS/DASH: open without probing, so the streams can be chosen first
+    // (see select_streaming_track); probing would fetch every variant.
+    let probe_later = crate::demuxer::demux::is_hls_or_dash(&path_display);
+    let opened = if probe_later {
+        // FFmpeg's DASH demuxer can't resolve segments of a relative local
+        // path like "dir/manifest.mpd", so give it an absolute one.
+        let absolute = (!path_display.contains("://"))
+            .then(|| std::path::absolute(&*path_display).ok())
+            .flatten()
+            .and_then(|p| std::ffi::CString::new(p.to_string_lossy().into_owned()).ok());
+        open_input_unprobed(absolute.as_deref().unwrap_or(path))
+    } else {
+        AVFormatContextInput::open(path, None, &mut None)
+    };
+    let fmt_ctx = match opened {
         Ok(ctx) => ctx,
         Err(e) => {
             let err_msg = format!("Failed to open input file with FFmpeg: {}\n\0", e);
@@ -172,6 +193,9 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
         (*enc_ctx).timing = (*dec_ctx).timing;
         crate::bindings::ccxr_dtvcc_set_encoder((*dec_ctx).dtvcc_rust, enc_ctx);
     }
+
+    let format_name = CStr::from_ptr((*(*fmt_ctx.as_ptr()).iformat).name).to_bytes();
+    let streaming = format_name == b"hls" || format_name == b"dash";
 
     // Enumerate tracks
     let mut tracks: Vec<TrackInfo> = Vec::new();
@@ -211,6 +235,10 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
                 Some(TrackType::Tx3g)
             } else if codec_id == ffi::AV_CODEC_ID_DVD_SUBTITLE {
                 Some(TrackType::DvdSub)
+            } else if streaming && codec_id == ffi::AV_CODEC_ID_WEBVTT {
+                // Only the plain-text cues of HLS renditions; WebVTT inside MP4
+                // (wvtt) comes boxed and isn't handled.
+                Some(TrackType::WebVtt)
             } else {
                 None
             }
@@ -226,6 +254,7 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
                 TrackType::Cea708 => "CEA-708",
                 TrackType::Tx3g => "tx3g",
                 TrackType::DvdSub => "dvdsub",
+                TrackType::WebVtt => "WebVTT",
             };
             let msg = format!(
                 "Track {}, type={} timescale={}\n\0",
@@ -233,12 +262,34 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
             );
             mprint_text(msg.as_ptr() as *const c_char);
 
+            let extradata = (*codecpar).extradata;
+            // Only HLS/DASH: MP4 files keep the length-prefixed default.
+            let annex_b = streaming
+                && matches!(tt, TrackType::AvcH264 | TrackType::HevcH265)
+                && (extradata.is_null()
+                    || (*codecpar).extradata_size < 3
+                    || (*extradata == 0 && *extradata.add(1) == 0));
             tracks.push(TrackInfo {
                 stream_index: i,
                 track_type: tt,
                 timescale,
+                annex_b,
             });
         }
+    }
+
+    if streaming {
+        select_streaming_track(
+            fmt_ctx.as_ptr() as *mut ffi::AVFormatContext,
+            &mut tracks,
+            (*ctx).mp4_cfg.mp4vidtrack() != 0,
+        );
+    }
+    if probe_later
+        && ffi::avformat_find_stream_info(fmt_ctx.as_ptr() as *mut _, std::ptr::null_mut()) < 0
+    {
+        let msg = b"Could not read stream info, continuing\n\0";
+        mprint_text(msg.as_ptr() as *const c_char);
     }
 
     // Count track types
@@ -255,7 +306,11 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
         .filter(|t| {
             matches!(
                 t.track_type,
-                TrackType::Cea608 | TrackType::Cea708 | TrackType::Tx3g | TrackType::DvdSub
+                TrackType::Cea608
+                    | TrackType::Cea708
+                    | TrackType::Tx3g
+                    | TrackType::DvdSub
+                    | TrackType::WebVtt
             )
         })
         .count();
@@ -278,7 +333,11 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
     // Determine NAL unit sizes from extradata for video tracks
     let mut nal_sizes: Vec<(usize, u8)> = Vec::new();
     for track in &tracks {
-        if track.track_type == TrackType::AvcH264 || track.track_type == TrackType::HevcH265 {
+        if track.annex_b {
+            // Parameter sets come in-band; extradata, if any, isn't a config record.
+            nal_sizes.push((track.stream_index, 4));
+        } else if track.track_type == TrackType::AvcH264 || track.track_type == TrackType::HevcH265
+        {
             let stream = *(*fmt_ctx.as_ptr()).streams.add(track.stream_index);
             let codecpar = (*stream).codecpar;
             let extradata = (*codecpar).extradata;
@@ -315,6 +374,8 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
     let mut prev_tx3g_end_ms: i64 = -1;
     let mut prev_dvdsub_pts: i64 = -1;
     let mut prev_dvdsub_data: Vec<u8> = Vec::new();
+    // HLS repeats a WebVTT cue in every segment it overlaps.
+    let mut recent_cues: Vec<(i64, i64, Vec<u8>)> = Vec::new();
 
     loop {
         let ret = ffi::av_read_frame(fmt_ctx.as_ptr() as *mut _, &mut pkt);
@@ -347,7 +408,21 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
                         .unwrap_or(4);
                     let is_hevc = (track.track_type == TrackType::HevcH265) as c_int;
 
-                    if pkt.size > 0 && !pkt.data.is_null() {
+                    if pkt.size > 0 && !pkt.data.is_null() && track.annex_b {
+                        let data = std::slice::from_raw_parts(pkt.data, pkt.size as usize);
+                        let mut sample = annex_b_to_length_prefixed(data);
+                        ccx_mp4_process_nal_sample(
+                            ctx,
+                            timescale,
+                            4,
+                            is_hevc,
+                            sample.as_mut_ptr(),
+                            sample.len() as c_uint,
+                            dts,
+                            cts_offset,
+                            sub,
+                        );
+                    } else if pkt.size > 0 && !pkt.data.is_null() {
                         ccx_mp4_process_nal_sample(
                             ctx,
                             timescale,
@@ -395,8 +470,34 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
                         }
                     }
                 }
-                TrackType::Tx3g => {
-                    if pkt.size > 0 && !pkt.data.is_null() {
+                TrackType::Tx3g | TrackType::WebVtt => {
+                    // A WebVTT cue becomes a tx3g sample: 16-bit length + text.
+                    let mut cue = Vec::new();
+                    if track.track_type == TrackType::WebVtt && pkt.size > 0 && !pkt.data.is_null()
+                    {
+                        let text = webvtt_cue_text(std::slice::from_raw_parts(
+                            pkt.data,
+                            pkt.size as usize,
+                        ));
+                        let text = &text.as_bytes()[..text.len().min(u16::MAX as usize)];
+                        let key = (pts, pkt.duration, text.to_vec());
+                        if recent_cues.contains(&key) {
+                            ffi::av_packet_unref(&mut pkt);
+                            continue;
+                        }
+                        if recent_cues.len() == 16 {
+                            recent_cues.remove(0);
+                        }
+                        recent_cues.push(key);
+                        cue.extend_from_slice(&(text.len() as u16).to_be_bytes());
+                        cue.extend_from_slice(text);
+                    }
+                    let (data, size) = if cue.is_empty() {
+                        (pkt.data, pkt.size)
+                    } else {
+                        (cue.as_mut_ptr(), cue.len() as c_int)
+                    };
+                    if size > 0 && !data.is_null() {
                         // Subtitle times are taken from the packet timestamps directly:
                         // the global timing pointer may already be past this subtitle
                         // because packets from every track are interleaved.
@@ -419,13 +520,8 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
                             };
                             ccx_mp4_flush_tx3g(ctx, sub, flush_end_ms);
                         }
-                        let r = ccx_mp4_process_tx3g_packet(
-                            ctx,
-                            pkt.data,
-                            pkt.size as c_uint,
-                            start_ms,
-                            sub,
-                        );
+                        let r =
+                            ccx_mp4_process_tx3g_packet(ctx, data, size as c_uint, start_ms, sub);
                         if r == 0 {
                             has_tx3g = true;
                             prev_tx3g_start_ms = start_ms;
@@ -547,6 +643,132 @@ pub unsafe fn processmp4_rust(ctx: *mut lib_ccx_ctx, path: &CStr, sub: *mut cc_s
     (*ctx).freport.mp4_cc_track_cnt = cc_count as u32;
 
     mp4_ret
+}
+
+/// HLS and DASH expose every variant and rendition, and FFmpeg downloads every
+/// stream that isn't discarded. Keep one: a subtitle rendition if there is one
+/// (dedicated caption tracks win over video, as in MP4, unless `--mp4vidtrack`),
+/// otherwise the lowest-bitrate video, since every variant carries the same
+/// captions.
+#[cfg(feature = "enable_mp4_ffmpeg")]
+unsafe fn select_streaming_track(
+    fmt_ctx: *mut ffi::AVFormatContext,
+    tracks: &mut Vec<TrackInfo>,
+    prefer_video: bool,
+) {
+    let stream = |i: usize| *(*fmt_ctx).streams.add(i);
+    let is_video = |t: &TrackInfo| matches!(t.track_type, TrackType::AvcH264 | TrackType::HevcH265);
+    let subtitles: Vec<usize> = tracks
+        .iter()
+        .filter(|t| !is_video(t))
+        .map(|t| t.stream_index)
+        .collect();
+    let keep = if !subtitles.is_empty() && (!prefer_video || !tracks.iter().any(is_video)) {
+        subtitles
+            .iter()
+            .copied()
+            .find(|&i| (*stream(i)).disposition & ffi::AV_DISPOSITION_DEFAULT as c_int != 0)
+            .or(subtitles.first().copied())
+    } else {
+        tracks
+            .iter()
+            .filter(|t| is_video(t))
+            .min_by_key(|t| {
+                let rate = ffi::av_dict_get(
+                    (*stream(t.stream_index)).metadata,
+                    b"variant_bitrate\0".as_ptr() as *const c_char,
+                    std::ptr::null(),
+                    0,
+                );
+                if rate.is_null() {
+                    u64::MAX
+                } else {
+                    CStr::from_ptr((*rate).value)
+                        .to_str()
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(u64::MAX)
+                }
+            })
+            .map(|t| t.stream_index)
+    };
+    tracks.retain(|t| Some(t.stream_index) == keep);
+    // FFmpeg's HLS demuxer starts subtitle renditions discarded; the kept
+    // stream has to be enabled explicitly.
+    for i in 0..(*fmt_ctx).nb_streams as usize {
+        (*stream(i)).discard = if Some(i) == keep {
+            ffi::AVDISCARD_DEFAULT
+        } else {
+            ffi::AVDISCARD_ALL
+        };
+    }
+}
+
+/// `AVFormatContextInput::open` without `avformat_find_stream_info`.
+#[cfg(feature = "enable_mp4_ffmpeg")]
+unsafe fn open_input_unprobed(path: &CStr) -> rsmpeg::error::Result<AVFormatContextInput> {
+    let mut fmt_ctx = std::ptr::null_mut();
+    let ret = ffi::avformat_open_input(
+        &mut fmt_ctx,
+        path.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null_mut(),
+    );
+    if ret < 0 {
+        return Err(rsmpeg::error::RsmpegError::OpenInputError(ret));
+    }
+    Ok(AVFormatContextInput::from_raw(
+        std::ptr::NonNull::new(fmt_ctx).unwrap(),
+    ))
+}
+
+/// Rewrite an Annex B sample (start codes, as in MPEG-TS) into 4-byte
+/// length-prefixed NAL units.
+fn annex_b_to_length_prefixed(data: &[u8]) -> Vec<u8> {
+    // (first payload byte, first byte of the start code)
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let code = if i > 0 && data[i - 1] == 0 { i - 1 } else { i };
+            starts.push((i + 3, code));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(data.len() + 4 * starts.len());
+    for (k, &(begin, _)) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).map_or(data.len(), |&(_, code)| code);
+        if end > begin {
+            out.extend_from_slice(&((end - begin) as u32).to_be_bytes());
+            out.extend_from_slice(&data[begin..end]);
+        }
+    }
+    out
+}
+
+/// WebVTT cue payload to plain text: tags dropped, character references decoded.
+fn webvtt_cue_text(payload: &[u8]) -> String {
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in String::from_utf8_lossy(payload).chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    // &amp; last, so "&amp;lt;" stays "&lt;".
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", "\u{a0}")
+        .replace("&lrm;", "\u{200e}")
+        .replace("&rlm;", "\u{200f}")
+        .replace("&amp;", "&")
+        .trim()
+        .to_string()
 }
 
 /// Process SPS/PPS/VPS NAL units from extradata
@@ -747,4 +969,29 @@ pub unsafe fn dumpchapters_rust(_ctx: *mut lib_ccx_ctx, path: &CStr) -> c_int {
     }
 
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annex_b_samples_become_length_prefixed() {
+        let sample = [
+            0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x06, 0xaa, 0xbb, 0, 0, 0, 1, 0x65,
+        ];
+        assert_eq!(
+            annex_b_to_length_prefixed(&sample),
+            [0, 0, 0, 2, 0x09, 0xf0, 0, 0, 0, 3, 0x06, 0xaa, 0xbb, 0, 0, 0, 1, 0x65]
+        );
+        assert!(annex_b_to_length_prefixed(&[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn webvtt_cues_lose_markup() {
+        assert_eq!(
+            webvtt_cue_text(b"<v Bob><i>Tom &amp; Jerry</i></v>\n&lt;3 &amp;lt;"),
+            "Tom & Jerry\n<3 &lt;"
+        );
+    }
 }

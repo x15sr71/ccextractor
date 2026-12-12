@@ -32,6 +32,16 @@ cfg_if! {
     }
 }
 
+/// HLS or DASH input: a URL, or a local `.m3u8`/`.mpd` playlist.
+pub fn is_hls_or_dash(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or_default();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || path.ends_with(".m3u8")
+        || path.ends_with(".mpd")
+}
+
 impl CcxDemuxer<'_> {
     pub fn get_filesize(&mut self) -> i64 {
         // Get the file descriptor from ctx.
@@ -165,6 +175,20 @@ impl CcxDemuxer<'_> {
             } else {
                 info!("Failed to initialize ffmpeg, falling back to legacy");
             }
+        }
+
+        if ccx_options.input_source == DataSource::File
+            && matches!(self.auto_stream, StreamMode::Autodetect | StreamMode::Mp4)
+            && is_hls_or_dash(file_name)
+        {
+            // FFmpeg fetches the playlist and segments itself; nothing to open here.
+            if cfg!(feature = "enable_mp4_ffmpeg") {
+                self.stream_mode = StreamMode::Mp4;
+                info!("\rInput is a URL or an HLS/DASH playlist, reading it with FFmpeg\n");
+                return 0;
+            }
+            error!("HLS/DASH input needs CCExtractor built with FFmpeg (-DWITH_FFMPEG=ON)\n");
+            return -1;
         }
 
         init_file_buffer(self);
@@ -406,6 +430,17 @@ mod tests {
             ))
             .ok();
         });
+    }
+
+    #[test]
+    fn test_is_hls_or_dash() {
+        assert!(is_hls_or_dash(
+            "https://example.com/live/master.m3u8?token=1"
+        ));
+        assert!(is_hls_or_dash("HTTP://example.com/manifest"));
+        assert!(is_hls_or_dash("dir/stream.MPD"));
+        assert!(!is_hls_or_dash("movie.mp4"));
+        assert!(!is_hls_or_dash("m3u8.ts"));
     }
 
     #[test]
