@@ -553,8 +553,10 @@ void user_data_registered_itu_t_t35(struct avc_ctx *ctx, unsigned char *userbuf,
 
 						// Enough room for CC captions?
 						if (cc_tmp_data + local_cc_count * 3 >= userend)
-							fatal(CCX_COMMON_EXIT_BUG_BUG,
-							      "Syntax problem: Too many caption blocks.");
+						{
+							mprint("\rWarning! Syntax problem: Too many caption blocks. Continuing...\n");
+							break; // Skip Block
+						}
 						if (cc_tmp_data[local_cc_count * 3] != 0xFF)
 						{
 							// See GitHub Issue #1001 for the related change
@@ -625,16 +627,22 @@ void user_data_registered_itu_t_t35(struct avc_ctx *ctx, unsigned char *userbuf,
 			cc_tmp_data = tbuf + 2;
 
 			if (local_cc_count * 3 + 3 != user_data_len)
-				fatal(CCX_COMMON_EXIT_BUG_BUG,
-				      "Syntax problem: user_data_len != cc_count*3+3.");
+			{
+				mprint("\rWarning! Syntax problem: user_data_len != cc_count*3+3. Continuing...\n");
+				break; // Skip Block
+			}
 
 			// Enough room for CC captions?
 			if (cc_tmp_data + local_cc_count * 3 >= userend)
-				fatal(CCX_COMMON_EXIT_BUG_BUG,
-				      "Syntax problem: Too many caption blocks.");
+			{
+				mprint("\rWarning! Syntax problem: Too many caption blocks. Continuing...\n");
+				break; // Skip Block
+			}
 			if (cc_tmp_data[local_cc_count * 3] != 0xFF)
-				fatal(CCX_COMMON_EXIT_BUG_BUG,
-				      "Syntax problem: Final 0xFF marker missing.");
+			{
+				mprint("\rWarning! Syntax problem: Final 0xFF marker missing. Continuing...\n");
+				break; // Skip Block
+			}
 
 			// Save the data and process once we know the sequence number
 			if ((((local_cc_count + ctx->cc_count) * 3) + 1) > ctx->cc_databufsize)

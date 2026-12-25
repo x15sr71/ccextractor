@@ -1,7 +1,7 @@
 use crate::avc::common_types::*;
 use crate::avc::core::{copy_ccdata_to_buffer, dump};
-use lib_ccxr::util::log::{DebugMessageFlag, ExitCause};
-use lib_ccxr::{debug, fatal, info};
+use lib_ccxr::util::log::DebugMessageFlag;
+use lib_ccxr::{debug, info};
 
 pub fn sei_rbsp(ctx: &mut AvcContextRust, seibuf: &[u8]) {
     if seibuf.is_empty() {
@@ -220,7 +220,8 @@ pub fn user_data_registered_itu_t_t35(ctx: &mut AvcContextRust, userbuf: &[u8]) 
 
                         // Enough room for CC captions?
                         if cc_tmp_data_start + local_cc_count * 3 >= userbuf.len() {
-                            fatal!(cause = ExitCause::Bug; "Syntax problem: Too many caption blocks.");
+                            info!("\rWarning! Syntax problem: Too many caption blocks. Continuing...\n");
+                            return; // Skip Block
                         }
 
                         if cc_tmp_data_start + local_cc_count * 3 < userbuf.len()
@@ -306,18 +307,21 @@ pub fn user_data_registered_itu_t_t35(ctx: &mut AvcContextRust, userbuf: &[u8]) 
             let cc_tmp_data_start = tbuf_idx + 2;
 
             if local_cc_count * 3 + 3 != user_data_len {
-                fatal!(cause = ExitCause::Bug; "Syntax problem: user_data_len != cc_count*3+3.");
+                info!("\rWarning! Syntax problem: user_data_len != cc_count*3+3. Continuing...\n");
+                return; // Skip Block
             }
 
             // Enough room for CC captions?
             if cc_tmp_data_start + local_cc_count * 3 >= userbuf.len() {
-                fatal!(cause = ExitCause::Bug; "Syntax problem: Too many caption blocks.");
+                info!("\rWarning! Syntax problem: Too many caption blocks. Continuing...\n");
+                return; // Skip Block
             }
 
             if cc_tmp_data_start + local_cc_count * 3 < userbuf.len()
                 && userbuf[cc_tmp_data_start + local_cc_count * 3] != 0xFF
             {
-                fatal!(cause = ExitCause::Bug; "Syntax problem: Final 0xFF marker missing.");
+                info!("\rWarning! Syntax problem: Final 0xFF marker missing. Continuing...\n");
+                return; // Skip Block
             }
 
             // Save the data and process once we know the sequence number
@@ -342,7 +346,7 @@ pub fn user_data_registered_itu_t_t35(ctx: &mut AvcContextRust, userbuf: &[u8]) 
 
 #[cfg(test)]
 mod tests {
-    use super::{sei_message, sei_rbsp};
+    use super::{sei_message, sei_rbsp, user_data_registered_itu_t_t35};
     use crate::avc::common_types::AvcContextRust;
     use lib_ccxr::util::log::{
         set_logger, CCExtractorLogger, DebugMessageFlag, DebugMessageMask, OutputTarget,
@@ -373,6 +377,32 @@ mod tests {
         let consumed = sei_message(&mut ctx, &bad_sei);
         assert_eq!(consumed, bad_sei.len());
         assert!(ctx.cc_data.is_empty());
+    }
+
+    #[test]
+    fn test_broken_cc_data_is_skipped() {
+        initialize_logger();
+        let bad_payloads: [&[u8]; 5] = [
+            // provider 0x31: two caption blocks announced, one present
+            b"\xB5\x00\x31GA94\x03\x42\xFF\xFC\x94\x20\xFF",
+            // provider 0x31: ends after the caption block count
+            b"\xB5\x00\x31GA94\x03\x42",
+            // provider 0x2F: caption blocks cut short
+            b"\xB5\x00\x2F\x03\x09\x42\xFF\xFC\x94\x20\xFF",
+            // provider 0x2F: length does not match the count
+            b"\xB5\x00\x2F\x03\x06\x42\xFF\xFC\x94\x20\xFC\x94\x20\xFF",
+            // provider 0x2F: no 0xFF marker
+            b"\xB5\x00\x2F\x03\x06\x41\xFF\xFC\x94\x20\x00",
+        ];
+        let mut ctx = AvcContextRust::default();
+        for payload in bad_payloads {
+            user_data_registered_itu_t_t35(&mut ctx, payload);
+            assert_eq!(ctx.cc_count, 0);
+        }
+
+        // The next good payload is still read
+        user_data_registered_itu_t_t35(&mut ctx, b"\xB5\x00\x31GA94\x03\x41\xFF\xFC\x94\x20\xFF");
+        assert_eq!(ctx.cc_count, 1);
     }
 
     #[test]
