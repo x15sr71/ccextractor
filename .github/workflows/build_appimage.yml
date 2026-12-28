@@ -168,6 +168,13 @@ jobs:
           chmod +x linux/${{ steps.appimage_name.outputs.name }}
           linux/${{ steps.appimage_name.outputs.name }} --version
 
+      - name: Test the hash in --version
+        if: always() && steps.appimage_name.outputs.name != ''
+        run: |
+          N=${{ steps.appimage_name.outputs.name }}
+          wget -q https://github.com/CCExtractor/ccextractor/releases/download/v0.96.6/$N -O released.AppImage
+          linux/test_appimage_hash.sh linux/$N released.AppImage
+
       - name: Upload AppImage artifact
         if: steps.should_build.outputs.should_build == 'true'
         uses: actions/upload-artifact@v7
