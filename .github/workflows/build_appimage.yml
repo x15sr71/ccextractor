@@ -176,7 +176,7 @@ jobs:
           linux/test_appimage_hash.sh linux/$N released.AppImage
 
       - name: Upload AppImage artifact
-        if: steps.should_build.outputs.should_build == 'true'
+        if: always() && steps.should_build.outputs.should_build == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.appimage_name.outputs.name }}
