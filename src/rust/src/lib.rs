@@ -780,7 +780,7 @@ fn running_binary() -> Option<std::path::PathBuf> {
     // AT_EXECFN is ccextractor.
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt;
+        use std::os::{raw::c_ulong, unix::ffi::OsStrExt};
         extern "C" {
             fn getauxval(kind: c_ulong) -> c_ulong;
         }
