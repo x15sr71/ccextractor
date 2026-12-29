@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: "true"
-  slow:
+  fail:
     runs-on: ubuntu-latest
     steps:
-      - run: sleep 300
+      - run: exit 1
